@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install dependencies & build single-file MCP App UI
+        run: |
+          npm install
+          npm run build
+          test -s monitor.html
+      - name: Syntax check Node modules
+        run: |
+          node --check mcp_server.mjs
+          node --check run_dsh.mjs
+          node --check ui/app.js
+          node --check ui/build.mjs
+      - name: Smoke test MCP protocol & ui:// resource
+        run: |
+          node --input-type=module -e '
+            import { spawn } from "node:child_process";
+            import readline from "node:readline";
+            const child = spawn(process.execPath, ["mcp_server.mjs"], { stdio: ["pipe", "pipe", "pipe"] });
+            const pending = new Map();
+            readline.createInterface({ input: child.stdout }).on("line", (line) => {
+              const m = JSON.parse(line);
+              if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+            });
+            let seq = 1;
+            const rpc = (method, params = {}) => new Promise((res, rej) => {
+              const id = seq++;
+              const t = setTimeout(() => rej(new Error("timeout " + method)), 5000);
+              pending.set(id, (m) => { clearTimeout(t); m.error ? rej(new Error(JSON.stringify(m.error))) : res(m.result); });
+              child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+            });
+            try {
+              const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "ci", version: "1" } });
+              if (!init.capabilities?.resources || !init.capabilities?.tools) throw new Error("missing capabilities");
+              const tools = await rpc("tools/list");
+              if (!tools.tools.some((t) => t.name === "dsh_monitor")) throw new Error("missing dsh_monitor");
+              const resRead = await rpc("resources/read", { uri: "ui://dsh-worker/monitor.html" });
+              if (!resRead.contents?.[0]?.text?.includes("DSH")) throw new Error("bad resource");
+              console.log("MCP smoke test passed");
+            } finally {
+              child.kill();
+            }
+          '
